@@ -2,6 +2,11 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: red; icon-glyph: mobile-alt;
 /**
+ * 更新说明（2026-12-26）：基于没带伞原版 bmw-linker 5.14.0 修改，修复登录，只支持验证码登录。
+ * 与原版区别：登录/刷新接口升级 v3 并携带 Approov 风控 token（向 Bimmer 匿名获取，手机号/验证码直连宝马官方）；
+ * nonce 本地计算；滑块识别重写；车辆图片接口升级 v5（失败回退 v3）。已移除密码登录。
+ */
+/**
  * 尊重作者代码,请勿直接抄袭
  * Author:meiDaiSan
  * Date:2023-10-25
