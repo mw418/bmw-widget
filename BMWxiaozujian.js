@@ -751,7 +751,13 @@ class Widget extends BaseWidget {
     if (!forceRefresh && cachedToken && lastUpdate > this.getCurrentTimeStamp() - 60 * 50) {
       return cachedToken;
     }
-    return await this.refreshToken(refreshToken);
+    let token = await this.refreshToken(refreshToken);
+    if (!token) {
+      // 小组件后台运行时网络请求容易失败，重试一次
+      await new Promise(r => Timer.schedule(2, false, r));
+      token = await this.refreshToken(this.keyGet(PHONE_MY_BMW_REFRESH_TOKEN) || refreshToken);
+    }
+    return token;
   }
 
   async refreshToken(refresh_token) {
@@ -783,7 +789,8 @@ class Widget extends BaseWidget {
   async getData(forceRefresh = false) {
     let accessToken = await this.getAccessToken(forceRefresh);
     if (!accessToken || accessToken == '') {
-        return null;
+        // token 刷新失败不等于未登录，先显示缓存的车辆数据
+        return await this.loadVehicleFromCache();
     }
     try {
 
@@ -857,7 +864,7 @@ class Widget extends BaseWidget {
 
   async getVehicleDetails(accesstoken, forceRefresh = false) {
     let vin = this.getValueByKey('vin') || '';
-    let cacheData = this.loadVehicleFromCache();
+    let cacheData = await this.loadVehicleFromCache();
     let vehicleData = null;
 
     try {
