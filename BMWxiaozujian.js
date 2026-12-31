@@ -2852,11 +2852,22 @@ class Widget extends BaseWidget {
             let response = await this.generateAlert(`郑重声明`, `小组件需要使用到您的BMW账号\n\r\n首次登录请使用手机号和短信验证码获取令牌\n\r\n账号凭证仅用于宝马官方登录，登录信息保存在本机钥匙串中，请妥善保管自己的账号\n\r\n小组件是开源、并且完全免费的，由BMW车主开发，所有责任与BMW公司无关\n\r\n开发者: meiDaiSan`, ["同意"], "取消")
             if (response == -1) return null;
             if (!await this.ensureLoginConsent()) return null;
+            let method = await this.presentSheet({
+              showCancel: true,
+              cancelText: '取消',
+              title: '登录方式',
+              message: '选择适合的登录方式',
+              options: [
+                { name: '账号和密码' },
+                { name: '短信验证码' }
+              ],
+            });
+            if (method != 0 && method != 1) return null;
             let phone;
             let resIndex = await this.generateInputAlert({
               title: '配置BMW登录',
-              message: '选择登录方式：账号密码或短信验证码',
-              confirmText: '下一步',
+              message: method == 0 ? '使用密码授权登录，密码只用于本次登录，不保存' : '使用短信授权登录',
+              confirmText: method == 0 ? '下一步' : '发送短信',
               options: [
                 { hint: '请输入手机号码', value: widgetSetting?.phone ? this.formatUserMobile(widgetSetting?.phone) : '' }
               ]
@@ -2873,8 +2884,6 @@ class Widget extends BaseWidget {
             }
             insertDesc = this.getHiddenStr(phone) || '未填写';
             this.writeWidgetSetting({ ...widgetSetting });
-            let method = await this.generateAlert('选择登录方式', '密码只用于本次登录，不保存', ['账号密码登录', '短信验证码登录'], '取消');
-            if (method == -1) return null;
             if (method == 0) {
               await this.myBMWPasswordLogin();
             } else {
