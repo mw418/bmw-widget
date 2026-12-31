@@ -2,9 +2,9 @@
 // These must be at the very top of the file. Do not edit.
 // icon-color: red; icon-glyph: mobile-alt;
 /**
- * 更新说明（2026-12-26）：基于没带伞原版 bmw-linker 5.14.0 修改，修复登录，只支持验证码登录。
+ * 更新说明（2026-12-26）：基于没带伞原版 bmw-linker 5.14.0 修改，修复登录，支持验证码和密码登录。
  * 与原版区别：登录/刷新接口升级 v3 并携带 Approov 风控 token（向 Bimmer 匿名获取，手机号/验证码直连宝马官方）；
- * nonce 本地计算；滑块识别重写；车辆图片接口升级 v5（失败回退 v3）。已移除密码登录。
+ * nonce 本地计算；滑块识别重写；车辆图片接口升级 v5（失败回退 v3）。密码登录为 RSA-OAEP 加密直连宝马官方，密码不保存。
  */
 /**
  * 尊重作者代码,请勿直接抄袭
@@ -112,6 +112,78 @@ function bmwBytesToWordArray(bytes) {
     words[i >>> 2] = (words[i >>> 2] || 0) | (bytes[i] << (24 - (i % 4) * 8));
   }
   return BMWCrypto.lib.WordArray.create(words, bytes.length);
+}
+
+// RSA-OAEP(SHA-1/MGF1-SHA1) 加密密码（移植自硬骨头 BMW-MINI-Linker 0.7.16 的 rsa-oaep）
+function bmwSha1Bytes(bytes) {
+  return bmwWordArrayToBytes(BMWCrypto.SHA1(bmwBytesToWordArray(bytes)));
+}
+function bmwMgf1Sha1(seed, length) {
+  const out = [];
+  let counter = 0;
+  while (out.length < length) {
+    const c = [(counter >>> 24) & 0xff, (counter >>> 16) & 0xff, (counter >>> 8) & 0xff, counter & 0xff];
+    for (const b of bmwSha1Bytes(seed.concat(c))) out.push(b);
+    counter++;
+  }
+  return out.slice(0, length);
+}
+function bmwReadTLV(der, off) {
+  const tag = der[off];
+  let len = der[off + 1];
+  let hdr = 2;
+  if (len & 0x80) {
+    const n = len & 0x7f;
+    len = 0;
+    for (let i = 0; i < n; i++) len = (len << 8) | der[off + 2 + i];
+    hdr = 2 + n;
+  }
+  return { tag, len, start: off + hdr, end: off + hdr + len };
+}
+function bmwBytesToBigInt(bytes) {
+  let x = 0n;
+  for (const b of bytes) x = (x << 8n) | BigInt(b);
+  return x;
+}
+function bmwEncryptPasswordRsa(pem, password) {
+  const b64 = String(pem).replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  const der = bmwWordArrayToBytes(BMWCrypto.enc.Base64.parse(b64));
+  const spki = bmwReadTLV(der, 0);
+  const algorithm = bmwReadTLV(der, spki.start);
+  const bitString = bmwReadTLV(der, algorithm.end);
+  const inner = bmwReadTLV(der, bitString.start + 1);
+  const nTlv = bmwReadTLV(der, inner.start);
+  const eTlv = bmwReadTLV(der, nTlv.end);
+  if (spki.tag !== 0x30 || bitString.tag !== 0x03 || inner.tag !== 0x30 || nTlv.tag !== 0x02 || eTlv.tag !== 0x02) {
+    throw new Error('PUBLIC_KEY_INVALID');
+  }
+  const n = bmwBytesToBigInt(der.slice(nTlv.start, nTlv.end));
+  const e = bmwBytesToBigInt(der.slice(eTlv.start, eTlv.end));
+  const size = Math.ceil(n.toString(2).length / 8);
+  const msg = bmwWordArrayToBytes(BMWCrypto.enc.Utf8.parse(password));
+  const hLen = 20;
+  if (msg.length > size - 2 * hLen - 2) throw new Error('RSA_PLAINTEXT_TOO_LONG');
+  const lHash = bmwSha1Bytes([]);
+  const psLength = size - msg.length - 2 * hLen - 2;
+  const db = [...lHash, ...new Array(psLength).fill(0), 0x01, ...msg];
+  const seed = [];
+  for (let i = 0; i < hLen; i++) seed.push(Math.floor(Math.random() * 256));
+  const dbMask = bmwMgf1Sha1(seed, size - hLen - 1);
+  const maskedDB = db.map((b, i) => b ^ dbMask[i]);
+  const seedMask = bmwMgf1Sha1(maskedDB, hLen);
+  const maskedSeed = seed.map((b, i) => b ^ seedMask[i]);
+  const em = [0x00, ...maskedSeed, ...maskedDB];
+  let result = 1n, base = bmwBytesToBigInt(em) % n, exp = e;
+  while (exp > 0n) {
+    if (exp & 1n) result = (result * base) % n;
+    exp >>= 1n;
+    if (exp > 0n) base = (base * base) % n;
+  }
+  const out = new Array(size).fill(0);
+  let v = result;
+  for (let i = size - 1; i >= 0; i--) { out[i] = Number(v & 0xffn); v >>= 8n; }
+  if (v !== 0n) throw new Error('RSA_ENCRYPT_FAILED');
+  return BMWCrypto.enc.Base64.stringify(bmwBytesToWordArray(out));
 }
 
 function bmwAesEncryptBlock(block, keyBytes) {
@@ -425,6 +497,10 @@ class Widget extends BaseWidget {
     const known = {
       MOBILE_INVALID: '请输入正确的中国大陆手机号（86 + 11 位，或 11 位手机号）。',
       SMS_CODE_INVALID: '请输入收到的 4～8 位短信验证码。',
+      PASSWORD_EMPTY: '请输入账号密码。',
+      PUBLIC_KEY_INVALID: 'BMW 公钥响应异常，请稍后重试。',
+      RSA_PLAINTEXT_TOO_LONG: '密码过长，无法加密提交。',
+      RSA_ENCRYPT_FAILED: '密码加密失败，请稍后重试。',
       SMS_REQUEST_REJECTED: '短信验证码发送失败，请稍后重试。',
       SMS_CHALLENGE_INVALID: '短信验证码挑战异常，请重新发送。',
       LOGIN_REJECTED: '登录失败，请稍后重试。',
@@ -741,6 +817,51 @@ class Widget extends BaseWidget {
         return null;
       }
     });
+  }
+
+  async myBMWPasswordLogin() {
+    const alert = new Alert();
+    alert.title = '配置BMW登录';
+    alert.message = '使用账号密码登录，密码只用于本次登录，不保存';
+    alert.addSecureTextField('BMW 账号密码', '');
+    alert.addAction('登录');
+    alert.addCancelAction('取消');
+    const index = await alert.presentAlert();
+    if (index === -1) return null;
+    try {
+      const password = alert.textFieldValue(0) || '';
+      if (!password) throw new Error('PASSWORD_EMPTY');
+      const mobile = this.formatUserMobile(String(this.getValueByKey('phone') || ''));
+      if (!/^86\d{11}$/.test(mobile)) throw new Error('MOBILE_INVALID');
+      const verifyId = await this.getSliderCaptcha(mobile);
+      const keyValue = await this.bmwLoginRequest('/eadrax-coas/v3/cop/publickey', { method: 'GET' });
+      const keyData = this.bmwRequireSuccessData(keyValue, 'PUBLIC_KEY');
+      if (typeof keyData.value !== 'string' || !keyData.value.includes('BEGIN PUBLIC KEY')) {
+        throw new Error('PUBLIC_KEY_INVALID');
+      }
+      const encrypted = bmwEncryptPasswordRsa(keyData.value, password);
+      const nonce = bmwComputeLoginNonce(mobile);
+      const value = await this.bmwLoginRequest('/eadrax-coas/v3/login/pwd', {
+        method: 'POST',
+        headers: { 'x-login-nonce': nonce },
+        body: JSON.stringify({ verifyId, password: encrypted, mobile })
+      });
+      const data = this.bmwRequireSuccessData(value, 'LOGIN');
+      if (typeof data.access_token !== 'string' || typeof data.refresh_token !== 'string' || typeof data.gcid !== 'string') {
+        throw new Error('LOGIN_TOKEN_CONTRACT_INVALID');
+      }
+      this.keySave(PHONE_MY_BMW_TOKEN, data.access_token);
+      this.keySave(PHONE_MY_BMW_REFRESH_TOKEN, data.refresh_token);
+      this.keySave(PHONE_MY_BMW_REFRESH_GCID, data.gcid);
+      this.keySave(PHONE_MY_BMW_TOKEN_UPDATE_LAST_AT, String(this.getCurrentTimeStamp()));
+      const vehicle = await this.getData(true);
+      if (!vehicle) return null;
+      await this.generateAlert('登录成功', '请在桌面添加小组件', ['好的']);
+      return true;
+    } catch (error) {
+      await this.generateAlert('登录失败', this.loginErrorMessage(error), ['好的']);
+      return null;
+    }
   }
 
   async getAccessToken(forceRefresh = false) {
@@ -2734,8 +2855,8 @@ class Widget extends BaseWidget {
             let phone;
             let resIndex = await this.generateInputAlert({
               title: '配置BMW登录',
-              message: '使用短信授权登录（密码登录已停用）',
-              confirmText: '发送短信',
+              message: '选择登录方式：账号密码或短信验证码',
+              confirmText: '下一步',
               options: [
                 { hint: '请输入手机号码', value: widgetSetting?.phone ? this.formatUserMobile(widgetSetting?.phone) : '' }
               ]
@@ -2752,9 +2873,15 @@ class Widget extends BaseWidget {
             }
             insertDesc = this.getHiddenStr(phone) || '未填写';
             this.writeWidgetSetting({ ...widgetSetting });
-            let otpId = await this.sendLoginSMS();
-            if (!otpId) return null;
-            await this.myBMWLogin(otpId);
+            let method = await this.generateAlert('选择登录方式', '密码只用于本次登录，不保存', ['账号密码登录', '短信验证码登录'], '取消');
+            if (method == -1) return null;
+            if (method == 0) {
+              await this.myBMWPasswordLogin();
+            } else {
+              let otpId = await this.sendLoginSMS();
+              if (!otpId) return null;
+              await this.myBMWLogin(otpId);
+            }
             break;
           case 'vin':
             let carList = await this.getVehicleList(await this.getAccessToken());
