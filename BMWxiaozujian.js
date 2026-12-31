@@ -819,19 +819,10 @@ class Widget extends BaseWidget {
     });
   }
 
-  async myBMWPasswordLogin() {
-    const alert = new Alert();
-    alert.title = '配置BMW登录';
-    alert.message = '使用账号密码登录，密码只用于本次登录，不保存';
-    alert.addSecureTextField('BMW 账号密码', '');
-    alert.addAction('登录');
-    alert.addCancelAction('取消');
-    const index = await alert.presentAlert();
-    if (index === -1) return null;
+  async myBMWPasswordLogin(phone, password) {
     try {
-      const password = alert.textFieldValue(0) || '';
       if (!password) throw new Error('PASSWORD_EMPTY');
-      const mobile = this.formatUserMobile(String(this.getValueByKey('phone') || ''));
+      const mobile = this.formatUserMobile(String(phone || this.getValueByKey('phone') || ''));
       if (!/^86\d{11}$/.test(mobile)) throw new Error('MOBILE_INVALID');
       const verifyId = await this.getSliderCaptcha(mobile);
       const keyValue = await this.bmwLoginRequest('/eadrax-coas/v3/cop/publickey', { method: 'GET' });
@@ -2849,8 +2840,9 @@ class Widget extends BaseWidget {
         console.log(item.name)
         switch (item.name) {
           case 'accountLogin':
-            let response = await this.generateAlert(`郑重声明`, `小组件需要使用到您的BMW账号\n\r\n首次登录请使用手机号和短信验证码获取令牌\n\r\n账号凭证仅用于宝马官方登录，登录信息保存在本机钥匙串中，请妥善保管自己的账号\n\r\n小组件是开源、并且完全免费的，由BMW车主开发，所有责任与BMW公司无关\n\r\n开发者: meiDaiSan`, ["同意"], "取消")
+            let response = this.keyGet('BMW_DECLARATION_AGREED') ? 0 : await this.generateAlert(`郑重声明`, `小组件需要使用到您的BMW账号\n\r\n首次登录请配置账号、验证码/密码进行令牌获取\n\r\n小组件不会收集您的个人账户信息，所有账号信息将存在iCloud或者iPhone上但也请您妥善保管自己的账号\n\r\n小组件是开源、并且完全免费的，由BMW车主开发，所有责任与BMW公司无关\n\r\n开发者: meiDaiSan`, ["同意"], "取消")
             if (response == -1) return null;
+            this.keySave('BMW_DECLARATION_AGREED', '1');
             if (!await this.ensureLoginConsent()) return null;
             let method = await this.presentSheet({
               showCancel: true,
@@ -2863,30 +2855,45 @@ class Widget extends BaseWidget {
               ],
             });
             if (method != 0 && method != 1) return null;
-            let phone;
-            let resIndex = await this.generateInputAlert({
-              title: '配置BMW登录',
-              message: method == 0 ? '使用密码授权登录，密码只用于本次登录，不保存' : '使用短信授权登录',
-              confirmText: method == 0 ? '下一步' : '发送短信',
-              options: [
-                { hint: '请输入手机号码', value: widgetSetting?.phone ? this.formatUserMobile(widgetSetting?.phone) : '' }
-              ]
-            }, async (inputArr) => {
-              this.reset = true;
-              phone = this.formatUserMobile(inputArr[0].value);
-              widgetSetting['phone'] = phone;
-              delete widgetSetting['password'];
-            });
-            if (resIndex == 0 || !phone) return null;
-            if (!/^86\d{11}$/.test(phone)) {
-              await this.generateAlert('手机号格式错误', '请输入 11 位手机号，或 86 开头的 13 位号码。', ['好的']);
-              return null;
+            let phone, password;
+            if (method == 0) {//密码登录
+              let resIndex = await this.generateInputAlert({
+                title: '配置BMW登录',
+                message: '使用密码授权登录',
+                confirmText: '登录',
+                options: [
+                  { hint: '请输入手机号码', value: widgetSetting?.phone ? this.formatUserMobile(widgetSetting?.phone) : '' },
+                  { hint: '请输入账号密码', value: '' }
+                ]
+              }, async (inputArr) => {
+                this.reset = true;
+                phone = inputArr[0].value;
+                password = inputArr[1].value;
+                widgetSetting['phone'] = this.formatUserMobile(phone);
+                delete widgetSetting['password'];
+              });
+              if (resIndex == 0 || !phone || !password) return null;
+              insertDesc = this.getHiddenStr(widgetSetting['phone']) || '未填写';
+              this.writeWidgetSetting({ ...widgetSetting });
+              await this.myBMWPasswordLogin(phone, password);
             }
-            insertDesc = this.getHiddenStr(phone) || '未填写';
-            this.writeWidgetSetting({ ...widgetSetting });
-            if (method == 0) {
-              await this.myBMWPasswordLogin();
-            } else {
+            if (method == 1) {//验证码登录
+              let resIndex = await this.generateInputAlert({
+                title: '配置BMW登录',
+                message: '使用短信授权登录',
+                confirmText: '发送短信',
+                options: [
+                  { hint: '请输入手机号码', value: widgetSetting?.phone ? this.formatUserMobile(widgetSetting?.phone) : '' }
+                ]
+              }, async (inputArr) => {
+                this.reset = true;
+                phone = inputArr[0].value;
+                widgetSetting['phone'] = this.formatUserMobile(phone);
+                delete widgetSetting['password'];
+              });
+              if (resIndex == 0 || !phone) return null;
+              insertDesc = this.getHiddenStr(widgetSetting['phone']) || '未填写';
+              this.writeWidgetSetting({ ...widgetSetting });
               let otpId = await this.sendLoginSMS();
               if (!otpId) return null;
               await this.myBMWLogin(otpId);
